@@ -37,6 +37,60 @@ object CaptionBarUtils {
     private const val TITLE_TEXT_SP = 18f
     private const val TITLE_TEXT_MIN_SP = 10f
 
+    data class CaptionGeometry(
+        val captionBottomPx: Int,
+        val contentTopPx: Int?,
+        val source: String,
+    ) {
+        val topChromePx: Int get() = maxOf(captionBottomPx, contentTopPx ?: 0)
+
+        fun additionalPaddingPx(workspaceTopPx: Int, basePaddingTopPx: Int): Int =
+            (captionBottomPx - workspaceTopPx - basePaddingTopPx).coerceAtLeast(0)
+    }
+
+    /** Coordinates are relative to decor, not the view's immediate parent or the display. */
+    @JvmStatic
+    fun topInDecor(decor: ViewGroup, view: View): Int? {
+        if (!ViewCompat.isLaidOut(decor) || !ViewCompat.isLaidOut(view)) return null
+        var parent: View? = view
+        while (parent !== decor) {
+            parent = parent?.parent as? View ?: return null
+        }
+        val bounds = Rect(0, 0, view.width, view.height)
+        decor.offsetDescendantRectToMyCoords(view, bounds)
+        return bounds.top
+    }
+
+    @JvmStatic
+    @JvmOverloads
+    fun measureCaption(
+        window: Window,
+        insets: WindowInsetsCompat? = ViewCompat.getRootWindowInsets(window.decorView),
+    ): CaptionGeometry {
+        val decor = window.decorView as ViewGroup
+        val contentTop = decor.findViewById<View>(android.R.id.content)?.let { topInDecor(decor, it) }
+        val insetBottom = maxOf(
+            insets?.getInsets(WindowInsetsCompat.Type.captionBar())?.top ?: 0,
+            insets?.getInsets(WindowInsetsCompat.Type.statusBars())?.top ?: 0,
+            insets?.let { boundingRects(it).maxOfOrNull { rect -> rect.bottom } } ?: 0,
+        )
+        // Older decor implementations reserve caption space without publishing caption insets.
+        val captionId = decor.resources.getIdentifier("caption", "id", "android")
+        val nativeCaption = if (captionId != 0) decor.findViewById<View>(captionId) else null
+        val nativeBottom = nativeCaption?.takeIf { caption ->
+            caption.height > 0 && generateSequence(caption as View?) { it.parent as? View }
+                .all { it.visibility == View.VISIBLE }
+        }
+            ?.let { caption -> topInDecor(decor, caption)?.plus(caption.height) } ?: 0
+        val bottom = maxOf(insetBottom, nativeBottom)
+        return when {
+            bottom > 0 -> CaptionGeometry(bottom, contentTop,
+                if (insetBottom >= nativeBottom) "insets" else "native-caption")
+            (contentTop ?: 0) > 0 -> CaptionGeometry(contentTop!!, contentTop, "content-offset")
+            else -> CaptionGeometry(0, contentTop, "unmeasured")
+        }
+    }
+
     data class CaptionDebug(
         val captionTop: Int,
         val statusTop: Int,
@@ -45,6 +99,7 @@ object CaptionBarUtils {
         val drawableStartPx: Int,
         val drawableEndPx: Int,
         val headerWidthPx: Int,
+        val geometry: CaptionGeometry,
     )
 
     class CaptionBarBinding internal constructor(
@@ -289,9 +344,8 @@ object CaptionBarUtils {
             val statusInsets = sourceInsets.getInsets(WindowInsetsCompat.Type.statusBars())
             val rawCaptionRects = boundingRects(sourceInsets)
 
-            val rectBottomPx = rawCaptionRects.maxOfOrNull { it.bottom } ?: 0
-            val insetTopPx = maxOf(captionInsets.top, statusInsets.top, rectBottomPx)
-            val captionHeightPx = if (insetTopPx > 0) insetTopPx else dpToPx(header, 40f)
+            val geometry = measureCaption(window, sourceInsets)
+            val captionHeightPx = geometry.captionBottomPx.takeIf { it > 0 } ?: dpToPx(header, 40f)
 
             // Apply height to header and title.
             header.updateLayoutParams<ViewGroup.LayoutParams> {
@@ -360,6 +414,7 @@ object CaptionBarUtils {
                         drawableStartPx = drawableArea.left,
                         drawableEndPx = drawableArea.right,
                         headerWidthPx = headerWidthPx,
+                        geometry = geometry,
                     ),
                 )
                 Log.d(
@@ -369,6 +424,14 @@ object CaptionBarUtils {
             }
 
             insets
+        }
+        var previousGeometry: CaptionGeometry? = null
+        decor.viewTreeObserver.addOnGlobalLayoutListener {
+            val geometry = measureCaption(window)
+            if (geometry != previousGeometry) {
+                previousGeometry = geometry
+                ViewCompat.requestApplyInsets(header)
+            }
         }
         if (header.parent != null) {
             header.requestApplyInsets()
