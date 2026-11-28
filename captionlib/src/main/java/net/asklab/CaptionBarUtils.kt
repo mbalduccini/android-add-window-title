@@ -50,7 +50,9 @@ object CaptionBarUtils {
 
     /** Coordinates are relative to decor, not the view's immediate parent or the display. */
     @JvmStatic
-    fun topInDecor(decor: ViewGroup, view: View): Int? {
+    fun topInDecor(decor: ViewGroup, view: View): Int? = boundsInDecor(decor, view)?.top
+
+    private fun boundsInDecor(decor: ViewGroup, view: View): Rect? {
         if (!ViewCompat.isLaidOut(decor) || !ViewCompat.isLaidOut(view)) return null
         var parent: View? = view
         while (parent !== decor) {
@@ -58,7 +60,38 @@ object CaptionBarUtils {
         }
         val bounds = Rect(0, 0, view.width, view.height)
         decor.offsetDescendantRectToMyCoords(view, bounds)
-        return bounds.top
+        return bounds
+    }
+
+    private fun nativeCaption(decor: ViewGroup): View? {
+        val captionId = decor.resources.getIdentifier("caption", "id", "android")
+        return if (captionId != 0) decor.findViewById(captionId) else null
+    }
+
+    /** Fallback for decor captions that do not publish WindowInsets control rectangles. */
+    @JvmStatic
+    fun measureNativeCaptionControls(window: Window): List<Rect> {
+        val decor = window.decorView as ViewGroup
+        val caption = nativeCaption(decor) ?: return emptyList()
+        if (generateSequence(caption as View?) { it.parent as? View }
+                .any { it.visibility != View.VISIBLE }) return emptyList()
+        val captionBounds = boundsInDecor(decor, caption) ?: return emptyList()
+        val controls = mutableListOf<Rect>()
+        fun visit(view: View) {
+            if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return
+            val before = controls.size
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+            }
+            // Prefer actual buttons over a clickable container spanning the entire caption.
+            if (view !== caption && view.isClickable && controls.size == before) {
+                boundsInDecor(decor, view)?.let { bounds ->
+                    if (bounds.intersect(captionBounds) && !bounds.isEmpty) controls.add(bounds)
+                }
+            }
+        }
+        visit(caption)
+        return controls
     }
 
     @JvmStatic
@@ -75,9 +108,7 @@ object CaptionBarUtils {
             insets?.let { boundingRects(it).maxOfOrNull { rect -> rect.bottom } } ?: 0,
         )
         // Older decor implementations reserve caption space without publishing caption insets.
-        val captionId = decor.resources.getIdentifier("caption", "id", "android")
-        val nativeCaption = if (captionId != 0) decor.findViewById<View>(captionId) else null
-        val nativeBottom = nativeCaption?.takeIf { caption ->
+        val nativeBottom = nativeCaption(decor)?.takeIf { caption ->
             caption.height > 0 && generateSequence(caption as View?) { it.parent as? View }
                 .all { it.visibility == View.VISIBLE }
         }
@@ -343,6 +374,12 @@ object CaptionBarUtils {
             val captionInsets = sourceInsets.getInsets(WindowInsetsCompat.Type.captionBar())
             val statusInsets = sourceInsets.getInsets(WindowInsetsCompat.Type.statusBars())
             val rawCaptionRects = boundingRects(sourceInsets)
+            val nativeControlRects = if (rawCaptionRects.isEmpty()) {
+                measureNativeCaptionControls(window)
+            } else {
+                emptyList()
+            }
+            val useNativeControls = nativeControlRects.isNotEmpty()
 
             val geometry = measureCaption(window, sourceInsets)
             val captionHeightPx = geometry.captionBottomPx.takeIf { it > 0 } ?: dpToPx(header, 40f)
@@ -358,14 +395,28 @@ object CaptionBarUtils {
             val buttonWidthPx = minOf(captionHeightPx, dpToPx(header, 32f))
 
             header.doOnLayout { v ->
-                val headerWidthPx = v.width
-                val captionRects = correctStartAndEndRects(rawCaptionRects, headerWidthPx)
-                val drawableArea = findDrawableArea(
-                    Rect(0, 0, headerWidthPx, captionHeightPx),
-                    captionRects,
-                )
+                val headerWidthPx = decor.width.takeIf { it > 0 } ?: v.width
+                val captionRects = if (useNativeControls) nativeControlRects else
+                    correctStartAndEndRects(rawCaptionRects, headerWidthPx)
+                val captionArea = Rect(0, 0, headerWidthPx, captionHeightPx)
+                val drawableArea = if (useNativeControls) {
+                    findNativeCaptionDrawableArea(captionArea, captionRects)
+                } else {
+                    findDrawableArea(captionArea, captionRects)
+                }
+                // Native decor controls live beneath our layer. Keep the whole layer between them,
+                // including its background and touch bounds, rather than just narrowing the title.
+                val headerLeft = if (useNativeControls) drawableArea.left else 0
+                val headerTop = if (useNativeControls) drawableArea.top else 0
+                header.updateLayoutParams<FrameLayout.LayoutParams> {
+                    width = if (useNativeControls) drawableArea.width() else ViewGroup.LayoutParams.MATCH_PARENT
+                    height = if (useNativeControls) drawableArea.height() else captionHeightPx
+                    updateMargins(left = headerLeft, top = headerTop)
+                }
+                val localArea = Rect(drawableArea).apply { offset(-headerLeft, -headerTop) }
+                val placeActionAfter = placeActionAfterDrawableArea && !useNativeControls
                 val actionWidthPx = if (actionButton.visibility == View.VISIBLE) {
-                    if (placeActionAfterDrawableArea) {
+                    if (placeActionAfter) {
                         buttonWidthPx
                     } else {
                         minOf(buttonWidthPx, drawableArea.width()).coerceAtLeast(0)
@@ -373,31 +424,31 @@ object CaptionBarUtils {
                 } else {
                     0
                 }
-                val actionStartPx = if (placeActionAfterDrawableArea && actionWidthPx > 0) {
-                    drawableArea.right
+                val actionStartPx = if (placeActionAfter && actionWidthPx > 0) {
+                    localArea.right
                 } else {
-                    drawableArea.right - actionWidthPx
+                    localArea.right - actionWidthPx
                 }
-                binding.layoutTitleAndIcon(Rect(drawableArea.left, drawableArea.top, actionStartPx, drawableArea.bottom))
+                binding.layoutTitleAndIcon(Rect(localArea.left, localArea.top, actionStartPx, localArea.bottom))
                 adjustTitleTextForCaption(titleView, resolvedMaxTitleLines)
                 actionButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                    width = buttonWidthPx
-                    height = captionHeightPx
-                    updateMargins(left = actionStartPx, top = drawableArea.top)
+                    width = actionWidthPx
+                    height = localArea.height()
+                    updateMargins(left = actionStartPx, top = localArea.top)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && actionWidthPx > 0) {
                     val minTouchWidthPx = dpToPx(header, 48f)
                     val extraTouchPx = ((minTouchWidthPx - actionWidthPx).coerceAtLeast(0)) / 2
-                    val touchRightLimit = if (placeActionAfterDrawableArea) {
+                    val touchRightLimit = if (placeActionAfter) {
                         headerWidthPx
                     } else {
-                        drawableArea.right
+                        localArea.right
                     }
                     val actionExclusionRect = Rect(
-                        (actionStartPx - extraTouchPx).coerceAtLeast(drawableArea.left),
-                        drawableArea.top,
+                        (actionStartPx - extraTouchPx).coerceAtLeast(localArea.left),
+                        localArea.top,
                         (actionStartPx + actionWidthPx + extraTouchPx).coerceAtMost(touchRightLimit),
-                        drawableArea.top + captionHeightPx,
+                        localArea.bottom,
                     )
                     actionButton.touchRectInParent = Rect(actionExclusionRect)
                     binding.setActionExclusionRect(actionExclusionRect, "layout")
@@ -419,17 +470,26 @@ object CaptionBarUtils {
                 )
                 Log.d(
                     "CaptionBarUtils",
-                    "caption layout header=$headerWidthPx drawable=$drawableArea actionStart=$actionStartPx actionEnd=${actionStartPx + actionWidthPx} actionWidth=$actionWidthPx rects=$captionRects",
+                    "caption layout header=$headerWidthPx drawable=$drawableArea actionStart=${headerLeft + actionStartPx} actionEnd=${headerLeft + actionStartPx + actionWidthPx} actionWidth=$actionWidthPx rects=$captionRects controlsSource=${if (useNativeControls) "native-caption" else "insets"}",
                 )
             }
 
             insets
         }
         var previousGeometry: CaptionGeometry? = null
+        var previousControls: List<Rect>? = null
+        var previousDecorWidth = -1
         decor.viewTreeObserver.addOnGlobalLayoutListener {
             val geometry = measureCaption(window)
-            if (geometry != previousGeometry) {
+            val controls = if (ViewCompat.getRootWindowInsets(decor)?.let { boundingRects(it) }.orEmpty().isEmpty()) {
+                measureNativeCaptionControls(window)
+            } else {
+                emptyList()
+            }
+            if (geometry != previousGeometry || controls != previousControls || decor.width != previousDecorWidth) {
                 previousGeometry = geometry
+                previousControls = controls
+                previousDecorWidth = decor.width
                 ViewCompat.requestApplyInsets(header)
             }
         }
@@ -515,7 +575,7 @@ object CaptionBarUtils {
         onResult: (String) -> Unit = {},
     ) {
         decorView.post {
-            val controller = window.insetsController
+            val controller = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) window.insetsController else null
             val status = if (controller != null) {
                 runCatching {
                     val mask = WindowInsetsController.APPEARANCE_TRANSPARENT_CAPTION_BAR_BACKGROUND or
@@ -565,6 +625,24 @@ object CaptionBarUtils {
                 widest.set(rect)
             }
         }
+        return widest
+    }
+
+    private fun findNativeCaptionDrawableArea(captionArea: Rect, controls: List<Rect>): Rect {
+        if (captionArea.isEmpty) return Rect()
+        val widest = Rect()
+        var start = captionArea.left
+        fun consider(end: Int) {
+            if (end - start > widest.width()) {
+                widest.set(start, captionArea.top, end, captionArea.bottom)
+            }
+        }
+        // The whole header needs a clear horizontal span, even when a button is shorter than it.
+        controls.filter { Rect.intersects(captionArea, it) }.sortedBy { it.left }.forEach { rect ->
+            consider(rect.left.coerceIn(captionArea.left, captionArea.right))
+            start = maxOf(start, rect.right.coerceAtMost(captionArea.right))
+        }
+        consider(captionArea.right)
         return widest
     }
 
@@ -691,9 +769,9 @@ object CaptionBarUtils {
             if (visibility != View.VISIBLE || !isShown || !isEnabled) return false
             val bounds = rawTouchBounds(touchRectInParent)
             val inside = event.rawX >= bounds.left &&
-                    event.rawX <= bounds.right &&
+                    event.rawX < bounds.right &&
                     event.rawY >= bounds.top &&
-                    event.rawY <= bounds.bottom
+                    event.rawY < bounds.bottom
             if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_UP) {
                 val loc = IntArray(2)
                 getLocationOnScreen(loc)
@@ -731,9 +809,9 @@ object CaptionBarUtils {
         private fun isRawEventInsideTouchRect(event: MotionEvent): Boolean {
             val bounds = rawTouchBounds(touchRectInParent)
             return event.rawX >= bounds.left &&
-                    event.rawX <= bounds.right &&
+                    event.rawX < bounds.right &&
                     event.rawY >= bounds.top &&
-                    event.rawY <= bounds.bottom
+                    event.rawY < bounds.bottom
         }
 
         private fun rawTouchBounds(touchRectInParent: Rect?): Rect {

@@ -52,7 +52,8 @@ Notes:
 - `setWindowTitle` automatically applies a transparent caption bar (Android 15+).
 - `useChromeCaptionBackground = true` paints the full caption area with Chrome's light gray.
 - Leave `useChromeCaptionBackground` false and pass `captionColor` to keep the previous title-box style.
-- `placeActionAfterDrawableArea = true` is experimental; it places the action button just beyond the reported drawable title area.
+- `placeActionAfterDrawableArea = true` is experimental; it places the action button just beyond the reported drawable title area. When a native decor caption supplies the controls instead of inset rectangles, the action stays inside the measured free area so those controls remain usable.
+- If the OS omits caption control inset rectangles, the library measures visible clickable controls in the native caption and limits the entire custom header to the space between them. No device-version checks or fixed button widths are required.
 - The library creates and overlays the caption header view for you; no extra layout wiring is needed.
 - The optional icon is aspect-fitted beside the title inside the drawable caption area. It does not change caption height and is hidden when there is too little room for the title and controls.
 
