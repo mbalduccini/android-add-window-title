@@ -68,6 +68,25 @@ object CaptionBarUtils {
         return if (captionId != 0) decor.findViewById(captionId) else null
     }
 
+    enum class CaptionHost { NATIVE_DECOR, INSETS, UNRESOLVED }
+
+    /** Ownership is independent of visibility: a hidden native caption still belongs to decor. */
+    @JvmStatic
+    @JvmOverloads
+    fun captionHost(
+        window: Window,
+        insets: WindowInsetsCompat? = ViewCompat.getRootWindowInsets(window.decorView),
+    ): CaptionHost {
+        val decor = window.decorView as ViewGroup
+        if (nativeCaption(decor) != null) return CaptionHost.NATIVE_DECOR
+        // A laid-out, attached decor without a native caption uses the surface/insets path,
+        // including fullscreen windows with zero caption insets.
+        if (ViewCompat.isLaidOut(decor) && decor.width > 0 && decor.height > 0 && insets != null) {
+            return CaptionHost.INSETS
+        }
+        return CaptionHost.UNRESOLVED
+    }
+
     /** Fallback for decor captions that do not publish WindowInsets control rectangles. */
     @JvmStatic
     fun measureNativeCaptionControls(window: Window): List<Rect> {
